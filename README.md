@@ -19,19 +19,26 @@ Designed for learners, instructors, and platform administrators, SkillForge LMS 
 
 ## Screenshots
 
-Place your screenshots inside the `images/` directory using the filenames below to display them automatically:
+- **Interface 1:**
+  ![Interface 1](images/Interface%201.png)
 
-- **Course Catalog:** `images/catalog.png`
-  ![Course Catalog](images/catalog.png)
+- **Interface 2:**
+  ![Interface 2](images/Interface%202.png)
 
-- **Course Learning Player:** `images/course-player.png`
-  ![Course Learning Player](images/course-player.png)
+- **Interface 3:**
+  ![Interface 3](images/Interface%203.png)
 
-- **Skill-Gap Analyzer:** `images/skill-gap.png`
-  ![Skill-Gap Analyzer](images/skill-gap.png)
+- **Interface 4:**
+  ![Interface 4](images/Interface%204.png)
 
-- **Analytics Dashboard:** `images/analytics.png`
-  ![Analytics Dashboard](images/analytics.png)
+- **Interface 5:**
+  ![Interface 5](images/Interface5.png)
+
+- **Interface 6:**
+  ![Interface 6](images/Interface%206.png)
+
+- **Interface 7:**
+  ![Interface 7](images/Interface%207.png)
 
 ---
 
