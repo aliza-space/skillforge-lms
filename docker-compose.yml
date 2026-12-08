@@ -1,0 +1,255 @@
+# ==============================================================================
+# Docker Compose Full-Stack Architecture (Step 10)
+# Orchestrates PostgreSQL, Redis, Meilisearch, one-shot Prisma Migrator,
+# Internal FastAPI Recommender (reco), NestJS API Gateway (api), and Next.js Web (web).
+#
+# Network & Exposure Boundaries:
+# - app_network: connects `web` <-> `api` ONLY (web has zero route to DB/Redis/Meili/reco).
+# - backend_network: connects `postgres`, `redis`, `meilisearch`, `migrate`, `reco`, `api`.
+# - `reco` is internal-only on `backend_network` and NEVER publishes host ports.
+# ==============================================================================
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: fsd2-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-lms_platform}
+      POSTGRES_USER: ${POSTGRES_USER:-lms_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-replace_with_local_postgres_password}
+      RECO_DB_PASSWORD: ${RECO_DB_PASSWORD:-replace_with_reco_readonly_password}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./infra/postgres/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - ./infra/postgres/02-reco-readonly.sh:/docker-entrypoint-initdb.d/02-reco-readonly.sh:ro
+      - ./infra/postgres/grant-reco-readonly.sql:/usr/local/share/fsd2/grant-reco-readonly.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-lms_user} -d ${POSTGRES_DB:-lms_platform}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - backend_network
+
+  redis:
+    image: redis:7-alpine
+    container_name: fsd2-redis
+    restart: unless-stopped
+    command: ["redis-server", "/usr/local/etc/redis/redis.conf"]
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+      - ./infra/redis/redis.conf:/usr/local/etc/redis/redis.conf:ro
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    networks:
+      - backend_network
+
+  meilisearch:
+    image: getmeili/meilisearch:v1.11
+    container_name: fsd2-meilisearch
+    restart: unless-stopped
+    environment:
+      MEILI_ENV: ${MEILI_ENV:-development}
+      MEILI_MASTER_KEY: ${MEILI_MASTER_KEY:-replace_with_local_meili_master_key}
+      MEILI_NO_ANALYTICS: ${MEILI_NO_ANALYTICS:-true}
+    ports:
+      - "${MEILI_PORT:-7700}:7700"
+    volumes:
+      - meilisearch_data:/meili_data
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://127.0.0.1:7700/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - backend_network
+
+  migrate:
+    build:
+      context: ./apps/api
+      dockerfile: Dockerfile
+      target: migrator
+    container_name: fsd2-migrate
+    restart: "no"
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-lms_user}:${POSTGRES_PASSWORD:-replace_with_local_postgres_password}@postgres:5432/${POSTGRES_DB:-lms_platform}?schema=public
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - backend_network
+
+  seed:
+    build:
+      context: ./apps/api
+      dockerfile: Dockerfile
+      target: migrator
+    profiles: ["seed"]
+    restart: "no"
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-lms_user}:${POSTGRES_PASSWORD:-replace_with_local_postgres_password}@postgres:5432/${POSTGRES_DB:-lms_platform}?schema=public
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    command: ["npx", "ts-node", "prisma/seed.ts"]
+    networks:
+      - backend_network
+
+  reco:
+    build:
+      context: ./apps/reco
+      dockerfile: Dockerfile
+      target: runtime
+    container_name: fsd2-reco
+    restart: unless-stopped
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      RECO_PORT: 8000
+      RECO_READONLY_DATABASE_URL: postgresql://${RECO_DB_USER:-reco_readonly}:${RECO_DB_PASSWORD:-replace_with_reco_readonly_password}@postgres:5432/${POSTGRES_DB:-lms_platform}
+      REDIS_URL: redis://redis:6379
+      RECO_INTERNAL_API_KEY: ${RECO_INTERNAL_API_KEY:-replace_with_internal_service_key}
+      RECO_CACHE_TTL_SECONDS: ${RECO_CACHE_TTL_SECONDS:-300}
+      RECO_LOG_LEVEL: ${RECO_LOG_LEVEL:-INFO}
+      RECO_HYBRID_CONTENT_WEIGHT: ${RECO_HYBRID_CONTENT_WEIGHT:-0.45}
+      RECO_HYBRID_COLLAB_WEIGHT: ${RECO_HYBRID_COLLAB_WEIGHT:-0.35}
+      RECO_HYBRID_POPULARITY_WEIGHT: ${RECO_HYBRID_POPULARITY_WEIGHT:-0.20}
+    # Intentionally NOT publishing host ports: internal backend network only.
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    stop_grace_period: 10s
+    networks:
+      - backend_network
+
+  api:
+    build:
+      context: ./apps/api
+      dockerfile: Dockerfile
+      target: runtime
+    container_name: fsd2-api
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      APP_ENV: ${APP_ENV:-development}
+      API_PORT: 3001
+      API_PREFIX: ${API_PREFIX:-api/v1}
+      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3000}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-lms_user}:${POSTGRES_PASSWORD:-replace_with_local_postgres_password}@postgres:5432/${POSTGRES_DB:-lms_platform}?schema=public
+      REDIS_URL: redis://redis:6379
+      MEILI_HOST: http://meilisearch:7700
+      MEILI_MASTER_KEY: ${MEILI_MASTER_KEY:-replace_with_local_meili_master_key}
+      MEILI_INDEX_COURSES: ${MEILI_INDEX_COURSES:-courses}
+      BULLMQ_SEARCH_CONCURRENCY: ${BULLMQ_SEARCH_CONCURRENCY:-5}
+      RECO_SERVICE_URL: http://reco:8000
+      RECO_INTERNAL_API_KEY: ${RECO_INTERNAL_API_KEY:-replace_with_internal_service_key}
+      RECO_TIMEOUT_MS: ${RECO_TIMEOUT_MS:-5000}
+      ANALYTICS_CACHE_TTL_SECONDS: ${ANALYTICS_CACHE_TTL_SECONDS:-60}
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:-replace_with_jwt_access_secret_min_16_chars}
+      JWT_ACCESS_EXPIRES_IN: ${JWT_ACCESS_EXPIRES_IN:-15m}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:-replace_with_jwt_refresh_secret_min_16_chars}
+      JWT_REFRESH_EXPIRES_IN: ${JWT_REFRESH_EXPIRES_IN:-7d}
+      INSTRUCTOR_INVITE_CODE: ${INSTRUCTOR_INVITE_CODE:-replace_with_instructor_invite_code}
+    ports:
+      - "${API_PORT:-3001}:3001"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      meilisearch:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      reco:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3001/api/v1/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    stop_grace_period: 15s
+    networks:
+      - app_network
+      - backend_network
+
+  web:
+    build:
+      context: ./apps/web
+      dockerfile: Dockerfile
+      target: runtime
+      args:
+        NEXT_PUBLIC_APP_NAME: ${NEXT_PUBLIC_APP_NAME:-SkillForge LMS}
+    container_name: fsd2-web
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      APP_ENV: ${APP_ENV:-development}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      API_INTERNAL_URL: http://api:3001/api/v1
+      PORT: 3000
+      HOSTNAME: 0.0.0.0
+    ports:
+      - "${WEB_PORT:-3000}:3000"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    stop_grace_period: 10s
+    networks:
+      - app_network
+
+volumes:
+  postgres_data:
+  redis_data:
+  meilisearch_data:
+
+networks:
+  app_network:
+    driver: bridge
+  backend_network:
+    driver: bridge

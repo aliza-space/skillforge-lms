@@ -1,0 +1,33 @@
+# ==============================================================================
+# Production Compose Override (Use with HTTPS termination / ingress in front of `web`)
+# Usage: docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --wait
+#
+# Effects:
+# - Removes host dev port bindings from postgres, redis, meilisearch, and api.
+# - Sets APP_ENV=production and COOKIE_SECURE=true across application services.
+# - Only `web` (:3000) remains exposed for the upstream HTTPS reverse proxy.
+# ==============================================================================
+
+services:
+  postgres:
+    ports: !reset []
+
+  redis:
+    ports: !reset []
+
+  meilisearch:
+    ports: !reset []
+
+  api:
+    ports: !reset []
+    environment:
+      APP_ENV: production
+
+  reco:
+    environment:
+      APP_ENV: production
+
+  web:
+    environment:
+      APP_ENV: production
+      COOKIE_SECURE: "true"
